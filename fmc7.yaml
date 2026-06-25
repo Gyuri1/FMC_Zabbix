@@ -9,8 +9,8 @@ zabbix_export:
       name: 'Cisco Secure Firewall Management Center by HTTP'
       description: |
         Monitors Cisco Secure Firewall Management Center (FMC) using its REST API.
-        Provides server version info, managed-device inventory, and device health.
-        Requires API URL, username, and password set as macros.
+        Authenticates via generatetoken, then collects server version info and
+        managed-device inventory in a single self-contained item.
 
         NOTE: Endpoints and JSON fields must be verified against the official
         FMC REST API guide for your version before relying on this template.
@@ -20,53 +20,102 @@ zabbix_export:
       groups:
         - name: 'Templates/Network devices'
       items:
-        # FMC auth: POST /api/fmc_platform/v1/auth/generatetoken with Basic Auth.
-        # Token is returned in the RESPONSE HEADER X-auth-access-token (not the body),
-        # along with DOMAIN_UUID. This must be captured via retrieve_mode: HEADERS.
+        # Single master item: authenticates (Basic auth built via btoa from
+        # username/password macros), reads X-auth-access-token + DOMAIN_UUID
+        # from the auth response headers, then fetches serverversion and
+        # devicerecords using that token. Returns one combined JSON blob.
         - uuid: 540f4e7329b2421081df92e84e967887
-          name: 'Get token'
+          name: 'Get FMC data'
           type: HTTP_AGENT
-          key: cisco.fmc.token.get
+          key: cisco.fmc.data.get
           history: '0'
           value_type: TEXT
           description: |
-            Requests an auth token from FMC /api/fmc_platform/v1/auth/generatetoken
-            using Basic Auth. The token is returned in the response header
-            "X-auth-access-token". Headers are captured via retrieve_mode.
+            Authenticates to FMC and collects server info and managed devices.
+            The auth POST and data GETs are performed inside JavaScript so the
+            freshly issued token is reused immediately (no token macro needed).
           timeout: '{$CISCO.FMC.DATA.TIMEOUT}'
           url: '{$CISCO.FMC.API.URL}/fmc_platform/v1/auth/generatetoken'
+          request_method: POST
+          status_codes: '200,204'
+          retrieve_mode: HEADERS
           http_proxy: '{$CISCO.FMC.HTTP_PROXY}'
-          authtype: BASIC
-          username: '{$CISCO.FMC.API.USERNAME}'
-          password: '{$CISCO.FMC.API.PASSWORD}'
-		  status_codes: '200,204'
           headers:
+            - name: Authorization
+              value: 'Basic {$CISCO.FMC.API.BASICAUTH}'
             - name: Content-Type
               value: application/json
-          request_method: POST
-          retrieve_mode: HEADERS
+          preprocessing:
+            - type: JAVASCRIPT
+              parameters:
+                - |
+                  // 'value' = raw response HEADERS from the generatetoken POST.
+                  var token = (value.match(/X-auth-access-token:\s*(\S+)/i) || [])[1];
+                  var domain = (value.match(/DOMAIN_UUID:\s*(\S+)/i) || [])[1];
+
+                  if (!token || !domain) {
+                  	return JSON.stringify({ error: 'Failed to obtain token or domain UUID from auth response.' });
+                  }
+
+                  var base = '{$CISCO.FMC.API.URL}';
+                  var proxy = '{$CISCO.FMC.HTTP_PROXY}';
+
+                  function get(url) {
+                  	var req = new HttpRequest();
+                  	if (proxy) { req.setProxy(proxy); }
+                  	req.addHeader('X-auth-access-token: ' + token);
+                  	req.addHeader('Accept: application/json');
+                  	var resp = req.get(url);
+                  	if (req.getStatus() < 200 || req.getStatus() >= 300) {
+                  		throw 'Request to ' + url + ' failed with status ' + req.getStatus() + ': ' + resp;
+                  	}
+                  	return JSON.parse(resp);
+                  }
+
+                  try {
+                  	var data = {};
+                  	data.serverinfo = get(base + '/fmc_platform/v1/info/serverversion');
+                  	data.devices = get(base + '/fmc_config/v1/domain/' + domain + '/devices/devicerecords');
+                  	return JSON.stringify(data);
+                  }
+                  catch (error) {
+                  	error += (String(error).endsWith('.')) ? '' : '.';
+                  	Zabbix.log(3, '[ FMC ] ERROR: ' + error);
+                  	return JSON.stringify({ error: String(error) });
+                  }
           tags:
             - tag: component
               value: raw
 
-        - uuid: 6a314860e9d1423ebaf730fd68f958e7
-          name: 'Get server info'
-          type: HTTP_AGENT
-          key: cisco.fmc.serverinfo.get
-          history: '0'
+        - uuid: cddccf7991834f57bdf649831da1e4e8
+          name: 'Data item errors'
+          type: DEPENDENT
+          key: cisco.fmc.data.get.errors
+          history: 1h
           value_type: TEXT
-          description: 'Server version info from /api/fmc_platform/v1/info/serverversion.'
-          timeout: '{$CISCO.FMC.DATA.TIMEOUT}'
-          url: '{$CISCO.FMC.API.URL}/fmc_platform/v1/info/serverversion'
-          http_proxy: '{$CISCO.FMC.HTTP_PROXY}'
-          headers:
-            - name: X-auth-access-token
-              value: '{$CISCO.FMC.TOKEN}'
-            - name: Accept
-              value: application/json
+          description: 'Collects errors from the FMC data request.'
+          preprocessing:
+            - type: JSONPATH
+              parameters:
+                - $.error
+              error_handler: CUSTOM_VALUE
+            - type: DISCARD_UNCHANGED_HEARTBEAT
+              parameters:
+                - 1h
+          master_item:
+            key: cisco.fmc.data.get
           tags:
             - tag: component
-              value: raw
+              value: error
+          triggers:
+            - uuid: 571dea8823e1421da020893a7e354db0
+              expression: 'length(last(/Cisco Secure Firewall Management Center by HTTP/cisco.fmc.data.get.errors))>0'
+              name: 'Cisco Secure FMC: There are errors in the ''Get FMC data'' metric'
+              priority: WARNING
+              description: 'An error occurred when trying to get data from the FMC API.'
+              tags:
+                - tag: scope
+                  value: availability
 
         - uuid: 01848c2c37744b5780c2c82fbab154d6
           name: 'Software version'
@@ -77,94 +126,24 @@ zabbix_export:
           preprocessing:
             - type: JSONPATH
               parameters:
-                - $.items[0].serverVersion
+                - $.serverinfo.items[0].serverVersion
             - type: DISCARD_UNCHANGED_HEARTBEAT
               parameters:
                 - 12h
           master_item:
-            key: cisco.fmc.serverinfo.get
+            key: cisco.fmc.data.get
           tags:
             - tag: component
               value: system
 
-        - uuid: cddccf7991834f57bdf649831da1e4e8
-          name: 'Server info item errors'
-          type: DEPENDENT
-          key: cisco.fmc.serverinfo.get.errors
-          history: 1h
-          value_type: TEXT
-          description: 'Collects errors from the server info request.'
-          preprocessing:
-            - type: JSONPATH
-              parameters:
-                - $.error
-              error_handler: CUSTOM_VALUE
-            - type: DISCARD_UNCHANGED_HEARTBEAT
-              parameters:
-                - 1h
-          master_item:
-            key: cisco.fmc.serverinfo.get
-          tags:
-            - tag: component
-              value: error
-          triggers:
-            - uuid: 571dea8823e1421da020893a7e354db0
-              expression: 'length(last(/Cisco Secure Firewall Management Center by HTTP/cisco.fmc.serverinfo.get.errors))>0'
-              name: 'Cisco Secure FMC: There are errors in the ''Get server info'' metric'
-              priority: WARNING
-              description: 'An error occurred when trying to get server info from the FMC API.'
-              tags:
-                - tag: scope
-                  value: availability
-
-          # NEW: regular item that fetches the raw managed-device JSON.
-        - uuid: 68f95d57ce7a4d37a92fbe3c3d72ffbb
-          name: 'Get managed devices'
-          type: HTTP_AGENT
-          key: cisco.fmc.devices.get
-          history: '0'
-          value_type: TEXT
-          description: 'Raw managed-device list from /devices/devicerecords.'
-          timeout: '{$CISCO.FMC.DATA.TIMEOUT}'
-          url: '{$CISCO.FMC.API.URL}/fmc_config/v1/domain/{$CISCO.FMC.DOMAIN.UUID}/devices/devicerecords'
-          http_proxy: '{$CISCO.FMC.HTTP_PROXY}'
-          headers:
-            - name: X-auth-access-token
-              value: '{$CISCO.FMC.TOKEN}'
-            - name: Accept
-              value: application/json
-          tags:
-            - tag: component
-              value: raw
-
       discovery_rules:
-        # Discovery rule is now DEPENDENT on the regular item above.
         - uuid: 15c14b704dbc4ac0a114efbf3277a3af
           name: 'Managed device discovery'
           type: DEPENDENT
           key: cisco.fmc.devices.discovery
           master_item:
-            key: cisco.fmc.devices.get        # <-- a real item, not the LLD rule
+            key: cisco.fmc.data.get
           description: 'Discovery of devices managed by this FMC.'
-          item_prototypes:
-            - uuid: c7a18f30e94b4d2fb6c5093e1a7d8f42
-              name: 'Managed device [{#NAME}]: Health status'
-              type: DEPENDENT
-              key: 'cisco.fmc.device.health["{#ID}"]'
-              value_type: CHAR
-              description: 'Health status of managed device {#NAME}.'
-              preprocessing:
-                - type: JSONPATH
-                  parameters:
-                    - '$.items[?(@.id == "{#ID}")].healthStatus.first()'
-                  error_handler: DISCARD_VALUE
-              master_item:
-                key: cisco.fmc.devices.get     # <-- same real item
-              tags:
-                - tag: component
-                  value: device
-                - tag: device
-                  value: '{#NAME}'
           preprocessing:
             - type: JAVASCRIPT
               parameters:
@@ -172,7 +151,7 @@ zabbix_export:
                   var data = JSON.parse(value),
                   	devices = [];
 
-                  (data.items || []).forEach(function (d) {
+                  ((data.devices && data.devices.items) || []).forEach(function (d) {
                   	devices.push({
                   		'{#ID}': d.id,
                   		'{#NAME}': d.name
@@ -183,7 +162,25 @@ zabbix_export:
             - type: DISCARD_UNCHANGED_HEARTBEAT
               parameters:
                 - 3h
-
+          item_prototypes:
+            - uuid: c7a18f30e94b4d2fb6c5093e1a7d8f42
+              name: 'Managed device [{#NAME}]: Health status'
+              type: DEPENDENT
+              key: 'cisco.fmc.device.health["{#ID}"]'
+              value_type: CHAR
+              description: 'Health status of managed device {#NAME}.'
+              preprocessing:
+                - type: JSONPATH
+                  parameters:
+                    - '$.devices.items[?(@.id == "{#ID}")].healthStatus.first()'
+                  error_handler: DISCARD_VALUE
+              master_item:
+                key: cisco.fmc.data.get
+              tags:
+                - tag: component
+                  value: device
+                - tag: device
+                  value: '{#NAME}'
 
       tags:
         - tag: class
@@ -193,7 +190,8 @@ zabbix_export:
         - tag: target
           value: cisco
         - tag: target
-          value: cisco-fmc	  
+          value: cisco-fmc
+
       macros:
         - macro: '{$CISCO.FMC.API.URL}'
           description: 'FMC REST API base URL, e.g. https://fmc.example.com/api'
@@ -202,14 +200,12 @@ zabbix_export:
         - macro: '{$CISCO.FMC.API.PASSWORD}'
           type: SECRET_TEXT
           description: 'FMC REST API password.'
-        - macro: '{$CISCO.FMC.TOKEN}'
+        - macro: '{$CISCO.FMC.API.BASICAUTH}'
           type: SECRET_TEXT
-          description: 'Auth token captured from generatetoken (X-auth-access-token).'
-        - macro: '{$CISCO.FMC.DOMAIN.UUID}'
-          description: 'FMC domain UUID (from auth token response header DOMAIN_UUID).'
+          description: 'Base64 of "username:password" for the generatetoken call.'
         - macro: '{$CISCO.FMC.DATA.TIMEOUT}'
           value: 15s
           description: 'Response timeout for the FMC REST API.'
         - macro: '{$CISCO.FMC.HTTP_PROXY}'
-          description: 'HTTP proxy value. If empty, no proxy is used.' 
+          description: 'HTTP proxy value. If empty, no proxy is used.'
 
