@@ -36,9 +36,10 @@ zabbix_export:
           timeout: '{$CISCO.FMC.DATA.TIMEOUT}'
           url: '{$CISCO.FMC.API.URL}/fmc_platform/v1/auth/generatetoken'
           http_proxy: '{$CISCO.FMC.HTTP_PROXY}'
+          authtype: BASIC
+          username: '{$CISCO.FMC.API.USERNAME}'
+          password: '{$CISCO.FMC.API.PASSWORD}'
           headers:
-            - name: Authorization
-              value: 'Basic {$CISCO.FMC.API.BASICAUTH}'
             - name: Content-Type
               value: application/json
           request_method: POST
@@ -200,9 +201,6 @@ zabbix_export:
         - macro: '{$CISCO.FMC.API.PASSWORD}'
           type: SECRET_TEXT
           description: 'FMC REST API password.'
-        - macro: '{$CISCO.FMC.API.BASICAUTH}'
-          type: SECRET_TEXT
-          description: 'Base64 of username:password for the generatetoken call.'
         - macro: '{$CISCO.FMC.TOKEN}'
           type: SECRET_TEXT
           description: 'Auth token captured from generatetoken (X-auth-access-token).'
@@ -212,5 +210,5 @@ zabbix_export:
           value: 15s
           description: 'Response timeout for the FMC REST API.'
         - macro: '{$CISCO.FMC.HTTP_PROXY}'
-          description: 'HTTP proxy value. If empty, no proxy is used.'		  
+          description: 'HTTP proxy value. If empty, no proxy is used.' 
 
