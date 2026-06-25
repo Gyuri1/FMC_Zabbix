@@ -39,6 +39,7 @@ zabbix_export:
           authtype: BASIC
           username: '{$CISCO.FMC.API.USERNAME}'
           password: '{$CISCO.FMC.API.PASSWORD}'
+		  status_codes: '200,204'
           headers:
             - name: Content-Type
               value: application/json
